@@ -1,0 +1,536 @@
+#include <mpi.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <algorithm>
+
+
+const double A1 = -3.5, B1 = 3.5;
+const double A2 = -5.5, B2 = 5.5;
+
+const double R = 3.0;
+
+struct Solver {
+    int M, N;
+    double h1, h2, eps, inv_eps2;
+    double *Q, *F, *B;
+
+    int rank, n_procs;
+    int procs_x, procs_y;
+    int coord_x, coord_y;
+    int i_first, n_x;
+    int j_first, n_y;
+    int i_begin, i_end, j_begin, j_end;
+    int rank_left, rank_right, rank_down, rank_up;
+    MPI_Comm comm;
+};
+
+void build_decomposition(Solver &s) {
+    const int nodes_x = s.M + 1, nodes_y = s.N + 1;
+
+    int best_procs_x = 0;
+    double best_ratio = 0.0;
+    for (int procs_x = 1; procs_x <= s.n_procs; ++procs_x) {
+        if (s.n_procs % procs_x != 0) {
+            continue;
+        }
+        const int procs_y = s.n_procs / procs_x;
+        const int n_x_min = nodes_x / procs_x;
+        const int n_y_min = nodes_y / procs_y;
+        if (n_x_min == 0 || n_y_min == 0) {
+            continue;
+        }
+        const int n_x_max = n_x_min + (nodes_x % procs_x != 0 ? 1 : 0);
+        const int n_y_max = n_y_min + (nodes_y % procs_y != 0 ? 1 : 0);
+        const double ratio = std::max((double)n_x_max / n_y_min, (double)n_y_max / n_x_min);
+        if (best_procs_x == 0 || ratio < best_ratio) {
+            best_procs_x = procs_x;
+            best_ratio = ratio;
+        }
+    }
+    if (best_procs_x == 0) {
+        if (s.rank == 0) {
+            std::fprintf(stderr, "grid %d x %d is too small for %d processes\n", s.M, s.N, s.n_procs);
+        }
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    s.procs_x = best_procs_x;
+    s.procs_y = s.n_procs / best_procs_x;
+
+    int dims[2] = {s.procs_x, s.procs_y};
+    int periods[2] = {0, 0};
+    MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &s.comm);
+    int coords[2];
+    MPI_Cart_coords(s.comm, s.rank, 2, coords);
+    s.coord_x = coords[0];
+    s.coord_y = coords[1];
+
+    const int base_x = nodes_x / s.procs_x, extra_x = nodes_x % s.procs_x;
+    const int base_y = nodes_y / s.procs_y, extra_y = nodes_y % s.procs_y;
+    s.n_x = base_x + (s.coord_x < extra_x ? 1 : 0);
+    s.i_first = s.coord_x * base_x + std::min(s.coord_x, extra_x);
+    s.n_y = base_y + (s.coord_y < extra_y ? 1 : 0);
+    s.j_first = s.coord_y * base_y + std::min(s.coord_y, extra_y);
+
+    s.i_begin = (s.i_first == 0 ? 2 : 1);
+    s.i_end = (s.i_first + s.n_x - 1 == s.M ? s.n_x - 1 : s.n_x);
+    s.j_begin = (s.j_first == 0 ? 2 : 1);
+    s.j_end = (s.j_first + s.n_y - 1 == s.N ? s.n_y - 1 : s.n_y);
+
+    MPI_Cart_shift(s.comm, 0, 1, &s.rank_left, &s.rank_right);
+    MPI_Cart_shift(s.comm, 1, 1, &s.rank_down, &s.rank_up);
+
+    if (s.rank == 0) {
+        std::printf("MPI processes = %d, grid %d x %d\n", s.n_procs, s.procs_x, s.procs_y);
+        if (best_ratio > 2.0) {
+            std::printf("warning: node ratio in a domain = %.3f > 2\n", best_ratio);
+        }
+    }
+}
+
+void build_coefficients(Solver &s) {
+    const int M = s.M, N = s.N;
+    s.h1 = (B1 - A1) / M;
+    s.h2 = (B2 - A2) / N;
+    double h = std::max(s.h1, s.h2);
+    s.eps = h * h;
+    s.inv_eps2 = 1.0 / (s.eps * s.eps);
+
+    const int local_stride = s.n_y + 2;
+    const int local_size = (s.n_x + 2) * local_stride;
+    s.Q = new double[local_size];
+    s.F = new double[local_size];
+    s.B = new double[local_size];
+
+    #pragma omp parallel for schedule(static)
+    for (int il = 0; il <= s.n_x + 1; ++il) {
+        for (int jl = 0; jl <= s.n_y + 1; ++jl) {
+            const int index = il * local_stride + jl;
+            s.Q[index] = 0.0;
+            s.F[index] = 0.0;
+            s.B[index] = 0.0;
+        }
+    }
+
+    const double h1 = s.h1, h2 = s.h2;
+    const double cell = h1 * h2;
+    double sumS = 0.0;
+    int n_in = 0, n_part = 0, n_out = 0;
+
+    #pragma omp parallel for schedule(static) reduction(+: sumS, n_in, n_part, n_out)
+    for (int il = s.i_begin; il <= s.i_end; ++il) {
+        for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+            const int i = s.i_first + il - 1;
+            const int j = s.j_first + jl - 1;
+            const double x_i = A1 + i * h1;
+            const double y_j = A2 + j * h2;
+            const double x_left = x_i - 0.5 * h1, x_right = x_i + 0.5 * h1;
+            const double y_lo = y_j - 0.5 * h2, y_hi = y_j + 0.5 * h2;
+
+            double S = 0.0;
+            for (int part = 0; part < 2; ++part) {
+                double y_bottom, y_top, center_circle_y;
+                if (part == 0) {
+                    y_bottom = std::max(y_lo, 0.0);
+                    y_top = y_hi;
+                    center_circle_y = 2.0;
+                } else {
+                    y_bottom = y_lo;
+                    y_top = std::min(y_hi, 0.0);
+                    center_circle_y = -2.0;
+                }
+                if (y_top <= y_bottom) continue;
+
+                const double corner_x[4] = {x_left, x_right, x_right, x_left};
+                const double corner_y[4] = {y_bottom, y_bottom, y_top, y_top};
+
+                double peak_x[8], peak_y[8];
+                int n = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const double begin_x = corner_x[k], begin_y = corner_y[k];
+                    const double end_x = corner_x[(k + 1) % 4], end_y = corner_y[(k + 1) % 4];
+
+                    if (begin_x * begin_x + (begin_y - center_circle_y) * (begin_y - center_circle_y) <= R * R) {
+                        peak_x[n] = begin_x;
+                        peak_y[n] = begin_y;
+                        ++n;
+                    }
+
+                    const double d_x = end_x - begin_x, d_y = end_y - begin_y;
+                    const double r_x = begin_x, r_y = begin_y - center_circle_y;
+                    const double coeff_t_2 = d_x * d_x + d_y * d_y;
+                    const double coeff_t_1 = d_x * r_x + d_y * r_y;
+                    const double coeff_t_0 = r_x * r_x + r_y * r_y - R * R;
+                    const double D1 = coeff_t_1 * coeff_t_1 - coeff_t_2 * coeff_t_0;
+                    if (D1 > 0.0) {
+                        const double sqrt_D1 = std::sqrt(D1);
+                        const double t1 = (-coeff_t_1 - sqrt_D1) / coeff_t_2;
+                        const double t2 = (-coeff_t_1 + sqrt_D1) / coeff_t_2;
+                        if (t1 > 0.0 && t1 < 1.0) {
+                            peak_x[n] = begin_x + t1 * d_x;
+                            peak_y[n] = begin_y + t1 * d_y; ++n;
+                        }
+                        if (t2 > 0.0 && t2 < 1.0) {
+                            peak_x[n] = begin_x + t2 * d_x;
+                            peak_y[n] = begin_y + t2 * d_y; ++n;
+                        }
+                    }
+                }
+
+                double double_area = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    const int k1 = (k + 1) % n;
+                    double_area += (peak_x[k] - x_left) * (peak_y[k1] - y_bottom) - (peak_x[k1] - x_left) * (peak_y[k] - y_bottom);
+
+                }
+                S += 0.5 * std::fabs(double_area);
+            }
+
+            const int index = il * local_stride + jl;
+            s.Q[index] = (1.0 - S / cell) * s.inv_eps2;
+            s.F[index] = S / cell;
+
+            double B = s.F[index] + s.Q[index] * std::sin(x_i + y_j);
+            if (i == 1) {
+                B += std::sin(A1 + y_j) / (h1 * h1);
+            }
+            if (i == M - 1) {
+                B += std::sin(B1 + y_j) / (h1 * h1);
+            }
+            if (j == 1) {
+                B += std::sin(x_i + A2) / (h2 * h2);
+            }
+            if (j == N - 1) {
+                B += std::sin(x_i + B2) / (h2 * h2);
+            }
+            s.B[index] = B;
+
+            sumS += S;
+            if (S >= cell * (1.0 - 1e-12)) {
+                ++n_in;
+            } else if (S <= cell * 1e-12) {
+                ++n_out;
+            } else {
+                ++n_part;
+            }
+        }
+    }
+
+    double sumS_total = 0.0;
+    MPI_Reduce(&sumS, &sumS_total, 1, MPI_DOUBLE, MPI_SUM, 0, s.comm);
+    int cells_local[3] = {n_in, n_part, n_out};
+    int cells_total[3] = {0, 0, 0};
+    MPI_Reduce(cells_local, cells_total, 3, MPI_INT, MPI_SUM, 0, s.comm);
+
+    if (s.rank == 0) {
+        const double exact = 18.0 * M_PI - (18.0 * std::acos(2.0 / 3.0) - 2.0 * std::sqrt(20.0));
+        std::printf("M = %d, N = %d, h1 = %.6f, h2 = %.6f, eps = %.6e\n", M, N, h1, h2, s.eps);
+        std::printf("sum S_ij = %.6f (exact area of D = %.6f, diff = %.3e)\n", sumS_total, exact, sumS_total - exact);
+        std::printf("cells: inside = %d, partial = %d, outside = %d\n", cells_total[0], cells_total[1], cells_total[2]);
+    }
+}
+
+void exchange_halo(const Solver &s, double *u, double *send_buffer, double *recv_buffer) {
+    const int local_stride = s.n_y + 2;
+
+    MPI_Sendrecv(&u[s.n_x * local_stride + 1], s.n_y, MPI_DOUBLE, s.rank_right, 0,
+                 &u[0 * local_stride + 1], s.n_y, MPI_DOUBLE, s.rank_left, 0,
+                 s.comm, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(&u[1 * local_stride + 1], s.n_y, MPI_DOUBLE, s.rank_left, 1,
+                 &u[(s.n_x + 1) * local_stride + 1], s.n_y, MPI_DOUBLE, s.rank_right, 1,
+                 s.comm, MPI_STATUS_IGNORE);
+
+    for (int il = 1; il <= s.n_x; ++il) {
+        send_buffer[il - 1] = u[il * local_stride + s.n_y];
+    }
+    MPI_Sendrecv(send_buffer, s.n_x, MPI_DOUBLE, s.rank_up, 2,
+                 recv_buffer, s.n_x, MPI_DOUBLE, s.rank_down, 2,
+                 s.comm, MPI_STATUS_IGNORE);
+    if (s.rank_down != MPI_PROC_NULL) {
+        for (int il = 1; il <= s.n_x; ++il) {
+            u[il * local_stride + 0] = recv_buffer[il - 1];
+        }
+    }
+
+    for (int il = 1; il <= s.n_x; ++il) {
+        send_buffer[il - 1] = u[il * local_stride + 1];
+    }
+    MPI_Sendrecv(send_buffer, s.n_x, MPI_DOUBLE, s.rank_down, 3,
+                 recv_buffer, s.n_x, MPI_DOUBLE, s.rank_up, 3,
+                 s.comm, MPI_STATUS_IGNORE);
+    if (s.rank_up != MPI_PROC_NULL) {
+        for (int il = 1; il <= s.n_x; ++il) {
+            u[il * local_stride + s.n_y + 1] = recv_buffer[il - 1];
+        }
+    }
+}
+
+void solve_cg(const Solver &s, double delta, double *w) {
+    const int M = s.M, N = s.N;
+    const int local_stride = s.n_y + 2;
+    const int local_size = (s.n_x + 2) * local_stride;
+    const double h1 = s.h1, h2 = s.h2;
+    const double ih1 = 1.0 / (h1 * h1), ih2 = 1.0 / (h2 * h2);
+    const double weight = h1 * h2;
+    const int max_iter = (M - 1) * (N - 1);
+
+    int trace_step = 0;
+    if (M >= 800) {
+        trace_step = 300;
+    } else if (M >= 400) {
+        trace_step = 100;
+    }
+
+    double *r = new double[local_size];
+    double *z = new double[local_size];
+    double *p = new double[local_size];
+    double *Ap = new double[local_size];
+    double *send_buffer = new double[s.n_x];
+    double *recv_buffer = new double[s.n_x];
+
+    #pragma omp parallel for schedule(static)
+    for (int il = 0; il <= s.n_x + 1; ++il) {
+        for (int jl = 0; jl <= s.n_y + 1; ++jl) {
+            const int index = il * local_stride + jl;
+            w[index] = 0.0;
+            r[index] = 0.0;
+            z[index] = 0.0;
+            p[index] = 0.0;
+            Ap[index] = 0.0;
+        }
+    }
+
+    int iter = 0, restarts = 0;
+    bool restart = true;
+    bool just_restarted = false;
+    double zr = 0.0;
+    double J_old = 0.0;
+    double diff = 0.0;
+    const char *reason = "max iterations reached";
+
+    while (iter < max_iter) {
+        if (restart) {
+            exchange_halo(s, w, send_buffer, recv_buffer);
+            zr = 0.0;
+            #pragma omp parallel for schedule(static) reduction(+: zr)
+            for (int il = s.i_begin; il <= s.i_end; ++il) {
+                for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                    const int index = il * local_stride + jl;
+                    const double Aw = -(w[index + local_stride] - 2.0 * w[index] + w[index - local_stride]) * ih1
+                                      - (w[index + 1] - 2.0 * w[index] + w[index - 1]) * ih2
+                                      + s.Q[index] * w[index];
+                    r[index] = s.B[index] - Aw;
+                    z[index] = r[index] / (2.0 * ih1 + 2.0 * ih2 + s.Q[index]);
+                    p[index] = z[index];
+                    zr += z[index] * r[index];
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &zr, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+            zr *= weight;
+            restart = false;
+            just_restarted = true;
+        }
+
+        exchange_halo(s, p, send_buffer, recv_buffer);
+        double pAp = 0.0;
+        #pragma omp parallel for schedule(static) reduction(+: pAp)
+        for (int il = s.i_begin; il <= s.i_end; ++il) {
+            for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                const int index = il * local_stride + jl;
+                Ap[index] = -(p[index + local_stride] - 2.0 * p[index] + p[index - local_stride]) * ih1
+                            - (p[index + 1] - 2.0 * p[index] + p[index - 1]) * ih2
+                            + s.Q[index] * p[index];
+                pAp += Ap[index] * p[index];
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &pAp, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+        pAp *= weight;
+        const double alpha = zr / pAp;
+
+        double brw = 0.0, brw_abs = 0.0, pp = 0.0;
+        #pragma omp parallel for schedule(static) reduction(+: brw, brw_abs, pp)
+        for (int il = s.i_begin; il <= s.i_end; ++il) {
+            for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                const int index = il * local_stride + jl;
+                w[index] += alpha * p[index];
+                r[index] -= alpha * Ap[index];
+                const double t = (s.B[index] + r[index]) * w[index];
+                brw += t;
+                brw_abs += std::fabs(t);
+                pp += p[index] * p[index];
+            }
+        }
+        double sums[3] = {brw, brw_abs, pp};
+        MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, s.comm);
+        brw = sums[0];
+        brw_abs = sums[1];
+        pp = sums[2];
+        const double J = -0.5 * weight * brw;
+        const double J_tol = 1e-12 * 0.5 * weight * brw_abs;
+        diff = std::fabs(alpha) * std::sqrt(weight * pp);
+        ++iter;
+
+        if (J > J_old + J_tol) {
+            #pragma omp parallel for schedule(static)
+            for (int il = s.i_begin; il <= s.i_end; ++il) {
+                for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                    w[il * local_stride + jl] -= alpha * p[il * local_stride + jl];
+                }
+            }
+            if (just_restarted) {
+                reason = "J stopped decreasing";
+                break;
+            }
+            ++restarts;
+            restart = true;
+            continue;
+        }
+        J_old = J;
+        just_restarted = false;
+
+        if (s.rank == 0 && trace_step > 0 && iter % trace_step == 0) {
+            std::printf("iter = %d, diff = %.6e\n", iter, diff);
+        }
+
+        if (diff < delta) {
+            if (s.rank == 0 && trace_step > 0 && iter % trace_step != 0) {
+                std::printf("iter = %d, diff = %.6e\n", iter, diff);
+            }
+            reason = "delta";
+            break;
+        }
+
+        double zr_new = 0.0;
+        #pragma omp parallel for schedule(static) reduction(+: zr_new)
+        for (int il = s.i_begin; il <= s.i_end; ++il) {
+            for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                const int index = il * local_stride + jl;
+                z[index] = r[index] / (2.0 * ih1 + 2.0 * ih2 + s.Q[index]);
+                zr_new += z[index] * r[index];
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &zr_new, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+        zr_new *= weight;
+        const double beta = zr_new / zr;
+        zr = zr_new;
+        #pragma omp parallel for schedule(static)
+        for (int il = s.i_begin; il <= s.i_end; ++il) {
+            for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
+                p[il * local_stride + jl] = z[il * local_stride + jl] + beta * p[il * local_stride + jl];
+            }
+        }
+    }
+
+    if (s.j_first == 0) {
+        for (int il = 1; il <= s.n_x; ++il) {
+            const double x = A1 + (s.i_first + il - 1) * h1;
+            w[il * local_stride + 1] = std::sin(x + A2);
+        }
+    }
+    if (s.j_first + s.n_y - 1 == N) {
+        for (int il = 1; il <= s.n_x; ++il) {
+            const double x = A1 + (s.i_first + il - 1) * h1;
+            w[il * local_stride + s.n_y] = std::sin(x + B2);
+        }
+    }
+    if (s.i_first == 0) {
+        for (int jl = 1; jl <= s.n_y; ++jl) {
+            const double y = A2 + (s.j_first + jl - 1) * h2;
+            w[1 * local_stride + jl] = std::sin(A1 + y);
+        }
+    }
+    if (s.i_first + s.n_x - 1 == M) {
+        for (int jl = 1; jl <= s.n_y; ++jl) {
+            const double y = A2 + (s.j_first + jl - 1) * h2;
+            w[s.n_x * local_stride + jl] = std::sin(B1 + y);
+        }
+    }
+
+    delete[] r;
+    delete[] z;
+    delete[] p;
+    delete[] Ap;
+    delete[] send_buffer;
+    delete[] recv_buffer;
+
+    if (s.rank == 0) {
+        std::printf("Grad: iterations = %d (max %d), restarts = %d, stop: %s\n",
+                    iter, max_iter, restarts, reason);
+    }
+}
+
+int main(int argc, char **argv) {
+    MPI_Init(&argc, &argv);
+
+    Solver s;
+    MPI_Comm_rank(MPI_COMM_WORLD, &s.rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &s.n_procs);
+
+    if (argc < 3) {
+        if (s.rank == 0) {
+            std::fprintf(stderr, "usage: %s M N\n", argv[0]);
+        }
+        MPI_Finalize();
+        return 1;
+    }
+    s.M = std::atoi(argv[1]);
+    s.N = std::atoi(argv[2]);
+    const double delta = 1e-6;
+    if (s.M < 2 || s.N < 2) {
+        if (s.rank == 0) {
+            std::fprintf(stderr, "bad arguments\n");
+        }
+        MPI_Finalize();
+        return 1;
+    }
+
+    build_decomposition(s);
+
+    MPI_Barrier(s.comm);
+    const double t0 = MPI_Wtime();
+    build_coefficients(s);
+    const double t1 = MPI_Wtime();
+    const int local_stride = s.n_y + 2;
+    const int local_size = (s.n_x + 2) * local_stride;
+    double *w = new double[local_size];
+    solve_cg(s, delta, w);
+    const double t2 = MPI_Wtime();
+
+    const int ic = s.M / 2, jc = s.N / 2;
+    double wmax = 0.0, wsum2 = 0.0, wcenter = 0.0;
+    for (int il = 1; il <= s.n_x; ++il) {
+        for (int jl = 1; jl <= s.n_y; ++jl) {
+            const int index = il * local_stride + jl;
+            wmax = std::max(wmax, std::fabs(w[index]));
+            wsum2 += w[index] * w[index];
+            if (s.i_first + il - 1 == ic && s.j_first + jl - 1 == jc) {
+                wcenter = w[index];
+            }
+        }
+    }
+    double wmax_total = 0.0;
+    MPI_Reduce(&wmax, &wmax_total, 1, MPI_DOUBLE, MPI_MAX, 0, s.comm);
+    double sums_local[2] = {wsum2, wcenter};
+    double sums_total[2] = {0.0, 0.0};
+    MPI_Reduce(sums_local, sums_total, 2, MPI_DOUBLE, MPI_SUM, 0, s.comm);
+    double times_local[3] = {t1 - t0, t2 - t1, t2 - t0};
+    double times_total[3] = {0.0, 0.0, 0.0};
+    MPI_Reduce(times_local, times_total, 3, MPI_DOUBLE, MPI_MAX, 0, s.comm);
+
+    if (s.rank == 0) {
+        const double wnorm = std::sqrt(s.h1 * s.h2 * sums_total[0]);
+        std::printf("max|w| = %.10f, w(%.4f, %.4f) = %.10f\n",
+                    wmax_total, A1 + ic * s.h1, A2 + jc * s.h2, sums_total[1]);
+        std::printf("||w|| (all nodes) = %.10f\n", wnorm);
+        std::printf("time: coefficients = %.4f s, Grad = %.4f s, total = %.4f s\n",
+                    times_total[0], times_total[1], times_total[2]);
+    }
+
+    delete[] w;
+    delete[] s.Q;
+    delete[] s.F;
+    delete[] s.B;
+    MPI_Comm_free(&s.comm);
+    MPI_Finalize();
+    return 0;
+}

@@ -158,6 +158,13 @@ void solve_cg(const Solver &s, double delta, double *w) {
     const double weight = h1 * h2;
     const int max_iter = (M - 1) * (N - 1);
  
+    int trace_step = 0;
+    if (M >= 800) {
+        trace_step = 300;
+    } else if (M >= 400) {
+        trace_step = 100;
+    }
+
     double *r = new double[size];
     double *z = new double[size];
     double *p = new double[size];
@@ -253,8 +260,15 @@ void solve_cg(const Solver &s, double delta, double *w) {
         }
         J_old = J;
         just_restarted = false;
+
+        if (trace_step > 0 && iter % trace_step == 0) {
+            std::printf("iter = %d, diff = %.6e\n", iter, diff);
+        }
  
         if (diff < delta) {
+            if (trace_step > 0 && iter % trace_step != 0) {
+                std::printf("iter = %d, diff = %.6e\n", iter, diff);
+            }
             reason = "delta";
             break;
         }
@@ -309,7 +323,7 @@ double wall_time() {
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s M N\n", argv[0]);
+        std::fprintf(stderr, "usage: %s M N [solution_file]\n", argv[0]);
         return 1;
     }
  
@@ -336,16 +350,35 @@ int main(int argc, char **argv) {
     solve_cg(s, delta, w);
     const double t2 = wall_time();
  
-    double wmax = 0.0;
+    double wmax = 0.0, wsum2 = 0.0;
     for (size_t k = 0; k < size; ++k) {
         wmax = std::max(wmax, std::fabs(w[k]));
+        wsum2 += w[k] * w[k];
     }
+    const double wnorm = std::sqrt(s.h1 * s.h2 * wsum2);
     const int ic = s.M / 2, jc = s.N / 2;
     std::printf("max|w| = %.10f, w(%.4f, %.4f) = %.10f\n",
                 wmax, A1 + ic * s.h1, A2 + jc * s.h2, w[ic * (s.N + 1) + jc]);
+    std::printf("||w|| (all nodes) = %.10f\n", wnorm);
     std::printf("time: coefficients = %.4f s, Grad = %.4f s, total = %.4f s\n",
                 t1 - t0, t2 - t1, t2 - t0);
     
+    if (argc > 3) {
+        FILE *file = std::fopen(argv[3], "w");
+        if (file == NULL) {
+            std::fprintf(stderr, "cannot open file %s\n", argv[3]);
+        } else {
+            std::fprintf(file, "%d %d\n", s.M, s.N);
+            for (int i = 0; i <= s.M; ++i) {
+                for (int j = 0; j <= s.N; ++j) {
+                    std::fprintf(file, j < s.N ? "%.10e " : "%.10e\n", w[i * (s.N + 1) + j]);
+                }
+            }
+            std::fclose(file);
+            std::printf("solution written to %s\n", argv[3]);
+        }
+    }
+
     delete[] w;
     delete[] s.Q;
     delete[] s.F;
