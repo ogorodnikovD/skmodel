@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
-
+#include <malloc.h>
 
 const double A1 = -3.5, B1 = 3.5;
 const double A2 = -5.5, B2 = 5.5;
@@ -465,6 +465,10 @@ int main(int argc, char **argv) {
     Solver s;
     MPI_Comm_rank(MPI_COMM_WORLD, &s.rank);
     MPI_Comm_size(MPI_COMM_WORLD, &s.n_procs);
+
+    if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 0 && s.rank == 0) {
+        std::fprintf(stderr, "warning: mallopt failed\n");
+    }
 
     if (argc < 3) {
         if (s.rank == 0) {
