@@ -4,6 +4,9 @@
 #include <cmath>
 #include <algorithm>
 #include <malloc.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 const double A1 = -3.5, B1 = 3.5;
 const double A2 = -5.5, B2 = 5.5;
@@ -81,7 +84,12 @@ void build_decomposition(Solver &s) {
     MPI_Cart_shift(s.comm, 1, 1, &s.rank_down, &s.rank_up);
 
     if (s.rank == 0) {
+#ifdef _OPENMP
+        std::printf("MPI processes = %d, grid %d x %d, OpenMP threads = %d\n",
+                    s.n_procs, s.procs_x, s.procs_y, omp_get_max_threads());
+#else
         std::printf("MPI processes = %d, grid %d x %d\n", s.n_procs, s.procs_x, s.procs_y);
+#endif
         if (best_ratio > 2.0) {
             std::printf("warning: node ratio in a domain = %.3f > 2\n", best_ratio);
         }
@@ -460,11 +468,16 @@ void solve_cg(const Solver &s, double delta, double *w) {
 }
 
 int main(int argc, char **argv) {
-    MPI_Init(&argc, &argv);
+    int provided = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
 
     Solver s;
     MPI_Comm_rank(MPI_COMM_WORLD, &s.rank);
     MPI_Comm_size(MPI_COMM_WORLD, &s.n_procs);
+
+    if (provided < MPI_THREAD_FUNNELED && s.rank == 0) {
+        std::printf("warning: MPI_THREAD_FUNNELED is not supported, provided = %d\n", provided);
+    }
 
     if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 0 && s.rank == 0) {
         std::fprintf(stderr, "warning: mallopt failed\n");

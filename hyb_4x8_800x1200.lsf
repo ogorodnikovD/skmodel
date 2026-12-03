@@ -1,0 +1,8 @@
+#BSUB -J "hyb_4x8_800x1200"
+#BSUB -n 4
+#BSUB -W 00:15
+#BSUB -o "hyb_4x8_800x1200.%J.out"
+#BSUB -e "hyb_4x8_800x1200.%J.err"
+#BSUB -R "affinity[core(8)]"
+source /polusfs/setenv/setup.SMPI
+OMP_NUM_THREADS=8 mpiexec --report-bindings ./prog_hybrid 800 1200
