@@ -3,6 +3,7 @@
 #include <cmath>
 #include <ctime>
 #include <algorithm>
+#include <malloc.h>
 #ifdef _OPENMP  
 #include <omp.h>
 #endif
@@ -327,6 +328,10 @@ int main(int argc, char **argv) {
         return 1;
     }
  
+    if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 0) {
+        std::fprintf(stderr, "warning: mallopt failed\n");
+    }
+
     Solver s;
     s.M = std::atoi(argv[1]);
     s.N = std::atoi(argv[2]);
