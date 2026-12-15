@@ -1,0 +1,7 @@
+#BSUB -J "big_omp_8"
+#BSUB -x
+#BSUB -W 00:15
+#BSUB -o "big_omp_8.%J.out"
+#BSUB -e "big_omp_8.%J.err"
+#BSUB -R "affinity[core(8)]"
+/polusfs/lsf/openmp/launchOpenMP.py ./prog_omp 12800 19200 30

@@ -1,0 +1,8 @@
+#BSUB -J "big_hyb_20x1"
+#BSUB -n 20
+#BSUB -W 00:15
+#BSUB -o "big_hyb_20x1.%J.out"
+#BSUB -e "big_hyb_20x1.%J.err"
+#BSUB -R "span[hosts=1] affinity[core(1)]"
+source /polusfs/setenv/setup.SMPI
+OMP_NUM_THREADS=1 mpiexec --report-bindings ./prog_hybrid 12800 19200 30

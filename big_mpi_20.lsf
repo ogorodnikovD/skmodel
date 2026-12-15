@@ -1,0 +1,8 @@
+#BSUB -J "big_mpi_20"
+#BSUB -n 20
+#BSUB -W 00:15
+#BSUB -o "big_mpi_20.%J.out"
+#BSUB -e "big_mpi_20.%J.err"
+#BSUB -R "span[hosts=1]"
+source /polusfs/setenv/setup.SMPI
+OMP_NUM_THREADS=1 mpiexec ./prog_mpi 12800 19200 30

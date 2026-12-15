@@ -1,0 +1,6 @@
+#BSUB -J "big_seq"
+#BSUB -x
+#BSUB -W 00:15
+#BSUB -o "big_seq.%J.out"
+#BSUB -e "big_seq.%J.err"
+./prog_seq 12800 19200 30

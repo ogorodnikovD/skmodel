@@ -1,10 +1,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
-#include <ctime>
 #include <algorithm>
 #include <malloc.h>
-#ifdef _OPENMP  
+#include <sys/time.h>
+#ifdef _OPENMP
 #include <omp.h>
 #endif
 
@@ -14,13 +14,25 @@ const double A2 = -5.5, B2 = 5.5;
 
 const double R = 3.0;
 
+enum {
+    TIME_INIT, TIME_COEFFICIENTS, TIME_GRAD, TIME_FINALIZE, TIME_TOTAL,
+    TIME_RESTART, TIME_AP, TIME_UPDATE, TIME_ROLLBACK, TIME_Z, TIME_P, TIME_OTHER,
+    TIME_COUNT
+};
+
+double wall_time() {
+    timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec + 1e-6 * tv.tv_usec;
+}
+
 struct Solver {
     int M, N;
     double h1, h2, eps, inv_eps2;
     double *Q, *F, *B;
 };
 
-void build_coefficients(Solver &s) {
+void build_coefficients(Solver &s, double *timer) {
     const int M = s.M, N = s.N;
     s.h1 = (B1 - A1) / M;
     s.h2 = (B2 - A2) / N;
@@ -28,6 +40,7 @@ void build_coefficients(Solver &s) {
     s.eps = h * h;
     s.inv_eps2 = 1.0 / (s.eps * s.eps);
 
+    double t = wall_time();
     const int size = (M + 1) * (N + 1);
     s.Q = new double[size];
     s.F = new double[size];
@@ -42,7 +55,9 @@ void build_coefficients(Solver &s) {
             s.B[index] = 0.0;
         }
     }
+    timer[TIME_INIT] += wall_time() - t;
 
+    t = wall_time();
     const double h1 = s.h1, h2 = s.h2;
     const double cell = h1 * h2;
     double sumS = 0.0;
@@ -60,11 +75,11 @@ void build_coefficients(Solver &s) {
             for (int part = 0; part < 2; ++part) {
                 double y_bottom, y_top, center_circle_y;
                 if (part == 0) {
-                    y_bottom = std::max(y_lo, 0.0); 
+                    y_bottom = std::max(y_lo, 0.0);
                     y_top = y_hi;
-                    center_circle_y = 2.0;  
-                } else { 
-                    y_bottom = y_lo; 
+                    center_circle_y = 2.0;
+                } else {
+                    y_bottom = y_lo;
                     y_top = std::min(y_hi, 0.0);
                     center_circle_y = -2.0;
                 }
@@ -117,10 +132,10 @@ void build_coefficients(Solver &s) {
 
             const int index = i * (N + 1) + j;
             s.Q[index] = (1.0 - S / cell) * s.inv_eps2;
-            s.F[index] = S / cell;  
+            s.F[index] = S / cell;
 
             double B = s.F[index] + s.Q[index] * std::sin(x_i + y_j);
-            if (i == 1) {   
+            if (i == 1) {
                 B += std::sin(A1 + y_j) / (h1 * h1);
             }
             if (i == M - 1) {
@@ -144,6 +159,7 @@ void build_coefficients(Solver &s) {
             }
         }
     }
+    timer[TIME_COEFFICIENTS] += wall_time() - t;
 
     const double exact = 18.0 * M_PI - (18.0 * std::acos(2.0 / 3.0) - 2.0 * std::sqrt(20.0));
     std::printf("M = %d, N = %d, h1 = %.6f, h2 = %.6f, eps = %.6e\n", M, N, h1, h2, s.eps);
@@ -151,14 +167,13 @@ void build_coefficients(Solver &s) {
     std::printf("cells: inside = %d, partial = %d, outside = %d\n", n_in, n_part, n_out);
 }
 
-void solve_cg(const Solver &s, double delta, double *w) {
+void solve_cg(const Solver &s, double delta, int max_iter, double *w, double *timer) {
     const int M = s.M, N = s.N, stride = N + 1;
     const int size = (M + 1) * (N + 1);
     const double h1 = s.h1, h2 = s.h2;
     const double ih1 = 1.0 / (h1 * h1), ih2 = 1.0 / (h2 * h2);
     const double weight = h1 * h2;
-    const int max_iter = (M - 1) * (N - 1);
- 
+
     int trace_step = 0;
     if (M >= 800) {
         trace_step = 300;
@@ -166,11 +181,12 @@ void solve_cg(const Solver &s, double delta, double *w) {
         trace_step = 100;
     }
 
+    double t = wall_time();
     double *r = new double[size];
     double *z = new double[size];
     double *p = new double[size];
     double *Ap = new double[size];
- 
+
     #pragma omp parallel for schedule(static)
     for (int i = 0; i <= M; ++i) {
         for (int j = 0; j <= N; ++j) {
@@ -182,6 +198,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
             Ap[index] = 0.0;
         }
     }
+    timer[TIME_INIT] += wall_time() - t;
 
     int iter = 0, restarts = 0;
     bool restart = true;
@@ -190,9 +207,11 @@ void solve_cg(const Solver &s, double delta, double *w) {
     double J_old = 0.0;
     double diff = 0.0;
     const char *reason = "max iterations reached";
- 
+
+    const double t_grad = wall_time();
     while (iter < max_iter) {
         if (restart) {
+            t = wall_time();
             zr = 0.0;
             #pragma omp parallel for schedule(static) reduction(+: zr)
             for (int i = 1; i < M; ++i) {
@@ -207,11 +226,13 @@ void solve_cg(const Solver &s, double delta, double *w) {
                     zr += z[index] * r[index];
                 }
             }
+            timer[TIME_RESTART] += wall_time() - t;
             zr *= weight;
             restart = false;
             just_restarted = true;
         }
- 
+
+        t = wall_time();
         double pAp = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: pAp)
         for (int i = 1; i < M; ++i) {
@@ -223,9 +244,11 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 pAp += Ap[index] * p[index];
             }
         }
+        timer[TIME_AP] += wall_time() - t;
         pAp *= weight;
         const double alpha = zr / pAp;
- 
+
+        t = wall_time();
         double brw = 0.0, brw_abs = 0.0, pp = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: brw, brw_abs, pp)
         for (int i = 1; i < M; ++i) {
@@ -239,18 +262,21 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 pp += p[index] * p[index];
             }
         }
+        timer[TIME_UPDATE] += wall_time() - t;
         const double J = -0.5 * weight * brw;
         const double J_tol = 1e-12 * 0.5 * weight * brw_abs;
         diff = std::fabs(alpha) * std::sqrt(weight * pp);
         ++iter;
- 
+
         if (J > J_old + J_tol) {
+            t = wall_time();
             #pragma omp parallel for schedule(static)
             for (int i = 1; i < M; ++i) {
                 for (int j = 1; j < N; ++j) {
                     w[i * stride + j] -= alpha * p[i * stride + j];
                 }
             }
+            timer[TIME_ROLLBACK] += wall_time() - t;
             if (just_restarted) {
                 reason = "J stopped decreasing";
                 break;
@@ -265,7 +291,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
         if (trace_step > 0 && iter % trace_step == 0) {
             std::printf("iter = %d, diff = %.6e\n", iter, diff);
         }
- 
+
         if (diff < delta) {
             if (trace_step > 0 && iter % trace_step != 0) {
                 std::printf("iter = %d, diff = %.6e\n", iter, diff);
@@ -273,7 +299,8 @@ void solve_cg(const Solver &s, double delta, double *w) {
             reason = "delta";
             break;
         }
- 
+
+        t = wall_time();
         double zr_new = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: zr_new)
         for (int i = 1; i < M; ++i) {
@@ -283,17 +310,22 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 zr_new += z[index] * r[index];
             }
         }
+        timer[TIME_Z] += wall_time() - t;
         zr_new *= weight;
         const double beta = zr_new / zr;
         zr = zr_new;
+        t = wall_time();
         #pragma omp parallel for schedule(static)
         for (int i = 1; i < M; ++i) {
             for (int j = 1; j < N; ++j) {
                 p[i * stride + j] = z[i * stride + j] + beta * p[i * stride + j];
             }
         }
+        timer[TIME_P] += wall_time() - t;
     }
- 
+    timer[TIME_GRAD] += wall_time() - t_grad;
+
+    t = wall_time();
     for (int i = 0; i <= M; ++i) {
         const double x = A1 + i * h1;
         w[i * stride] = std::sin(x + A2);
@@ -304,31 +336,30 @@ void solve_cg(const Solver &s, double delta, double *w) {
         w[j] = std::sin(A1 + y);
         w[M * stride + j] = std::sin(B1 + y);
     }
- 
+
     delete[] r;
     delete[] z;
     delete[] p;
     delete[] Ap;
+    timer[TIME_FINALIZE] += wall_time() - t;
 
     std::printf("Grad: iterations = %d (max %d), restarts = %d, stop: %s\n",
                 iter, max_iter, restarts, reason);
 }
- 
-double wall_time() {
-#ifdef _OPENMP
-    return omp_get_wtime();
-#else
-    return (double)std::clock() / CLOCKS_PER_SEC;
-#endif
-}
 
 int main(int argc, char **argv) {
+    const double t_start = wall_time();
+    double timer[TIME_COUNT];
+    for (int k = 0; k < TIME_COUNT; ++k) {
+        timer[k] = 0.0;
+    }
+
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s M N [solution_file]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s M N [max_iter]\n", argv[0]);
         return 1;
     }
- 
-    if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 0) {
+
+    if (mallopt(M_MMAP_MAX, 0) == 0) {
         std::fprintf(stderr, "warning: mallopt failed\n");
     }
 
@@ -340,53 +371,52 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "bad arguments\n");
         return 1;
     }
- 
+    int max_iter = (s.M - 1) * (s.N - 1);
+    if (argc >= 4 && std::atoi(argv[3]) > 0) {
+        max_iter = std::atoi(argv[3]);
+    }
+
 #ifdef _OPENMP
     std::printf("OpenMP threads = %d\n", omp_get_max_threads());
 #else
     std::printf("sequential version\n");
 #endif
- 
-    const double t0 = wall_time();
-    build_coefficients(s);
-    const double t1 = wall_time();
+
     const int size = (s.M + 1) * (s.N + 1);
     double *w = new double[size];
-    solve_cg(s, delta, w);
-    const double t2 = wall_time();
- 
+    timer[TIME_INIT] += wall_time() - t_start;
+
+    build_coefficients(s, timer);
+    solve_cg(s, delta, max_iter, w, timer);
+
+    double t = wall_time();
     double wmax = 0.0, wsum2 = 0.0;
-    for (size_t k = 0; k < size; ++k) {
+    for (int k = 0; k < size; ++k) {
         wmax = std::max(wmax, std::fabs(w[k]));
         wsum2 += w[k] * w[k];
     }
     const double wnorm = std::sqrt(s.h1 * s.h2 * wsum2);
     const int ic = s.M / 2, jc = s.N / 2;
-    std::printf("max|w| = %.10f, w(%.4f, %.4f) = %.10f\n",
-                wmax, A1 + ic * s.h1, A2 + jc * s.h2, w[ic * (s.N + 1) + jc]);
-    std::printf("||w|| (all nodes) = %.10f\n", wnorm);
-    std::printf("time: coefficients = %.4f s, Grad = %.4f s, total = %.4f s\n",
-                t1 - t0, t2 - t1, t2 - t0);
-    
-    if (argc > 3) {
-        FILE *file = std::fopen(argv[3], "w");
-        if (file == NULL) {
-            std::fprintf(stderr, "cannot open file %s\n", argv[3]);
-        } else {
-            std::fprintf(file, "%d %d\n", s.M, s.N);
-            for (int i = 0; i <= s.M; ++i) {
-                for (int j = 0; j <= s.N; ++j) {
-                    std::fprintf(file, j < s.N ? "%.10e " : "%.10e\n", w[i * (s.N + 1) + j]);
-                }
-            }
-            std::fclose(file);
-            std::printf("solution written to %s\n", argv[3]);
-        }
-    }
-
+    const double wcenter = w[ic * (s.N + 1) + jc];
     delete[] w;
     delete[] s.Q;
     delete[] s.F;
     delete[] s.B;
+    timer[TIME_FINALIZE] += wall_time() - t;
+    timer[TIME_TOTAL] = wall_time() - t_start;
+    timer[TIME_OTHER] = timer[TIME_GRAD]
+                        - (timer[TIME_RESTART] + timer[TIME_AP] + timer[TIME_UPDATE] + timer[TIME_ROLLBACK]
+                           + timer[TIME_Z] + timer[TIME_P]);
+
+    std::printf("max|w| = %.10f, w(%.4f, %.4f) = %.10f\n",
+                wmax, A1 + ic * s.h1, A2 + jc * s.h2, wcenter);
+    std::printf("||w|| (all nodes) = %.10f\n", wnorm);
+    std::printf("time: init = %.4f s, coefficients = %.4f s, Grad = %.4f s, finalize = %.4f s, total = %.4f s\n",
+                timer[TIME_INIT], timer[TIME_COEFFICIENTS], timer[TIME_GRAD],
+                timer[TIME_FINALIZE], timer[TIME_TOTAL]);
+    std::printf("time Grad loops: restart = %.4f s, Ap = %.4f s, update = %.4f s, rollback = %.4f s, "
+                "z = %.4f s, p = %.4f s, other = %.4f s\n",
+                timer[TIME_RESTART], timer[TIME_AP], timer[TIME_UPDATE],
+                timer[TIME_ROLLBACK], timer[TIME_Z], timer[TIME_P], timer[TIME_OTHER]);
     return 0;
 }

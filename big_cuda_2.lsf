@@ -1,0 +1,9 @@
+#BSUB -J "big_cuda_2"
+#BSUB -n 2
+#BSUB -W 00:15
+#BSUB -o "big_cuda_2.%J.out"
+#BSUB -e "big_cuda_2.%J.err"
+#BSUB -R "span[hosts=1]"
+#BSUB -gpu "num=2:mode=exclusive_process"
+source /polusfs/setenv/setup.SMPI
+mpiexec ./prog_cuda 12800 19200 30

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <algorithm>
 #include <malloc.h>
+#include <sys/time.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -12,6 +13,19 @@ const double A1 = -3.5, B1 = 3.5;
 const double A2 = -5.5, B2 = 5.5;
 
 const double R = 3.0;
+
+enum {
+    TIME_INIT, TIME_COEFFICIENTS, TIME_GRAD, TIME_FINALIZE, TIME_TOTAL,
+    TIME_RESTART, TIME_AP, TIME_UPDATE, TIME_ROLLBACK, TIME_Z, TIME_P,
+    TIME_HALO, TIME_ALLREDUCE, TIME_OTHER,
+    TIME_COUNT
+};
+
+double wall_time() {
+    timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec + 1e-6 * tv.tv_usec;
+}
 
 struct Solver {
     int M, N;
@@ -96,7 +110,7 @@ void build_decomposition(Solver &s) {
     }
 }
 
-void build_coefficients(Solver &s) {
+void build_coefficients(Solver &s, double *timer) {
     const int M = s.M, N = s.N;
     s.h1 = (B1 - A1) / M;
     s.h2 = (B2 - A2) / N;
@@ -104,6 +118,7 @@ void build_coefficients(Solver &s) {
     s.eps = h * h;
     s.inv_eps2 = 1.0 / (s.eps * s.eps);
 
+    double t = wall_time();
     const int local_stride = s.n_y + 2;
     const int local_size = (s.n_x + 2) * local_stride;
     s.Q = new double[local_size];
@@ -119,7 +134,9 @@ void build_coefficients(Solver &s) {
             s.B[index] = 0.0;
         }
     }
+    timer[TIME_INIT] += wall_time() - t;
 
+    t = wall_time();
     const double h1 = s.h1, h2 = s.h2;
     const double cell = h1 * h2;
     double sumS = 0.0;
@@ -229,6 +246,7 @@ void build_coefficients(Solver &s) {
     int cells_local[3] = {n_in, n_part, n_out};
     int cells_total[3] = {0, 0, 0};
     MPI_Reduce(cells_local, cells_total, 3, MPI_INT, MPI_SUM, 0, s.comm);
+    timer[TIME_COEFFICIENTS] += wall_time() - t;
 
     if (s.rank == 0) {
         const double exact = 18.0 * M_PI - (18.0 * std::acos(2.0 / 3.0) - 2.0 * std::sqrt(20.0));
@@ -273,14 +291,13 @@ void exchange_halo(const Solver &s, double *u, double *send_buffer, double *recv
     }
 }
 
-void solve_cg(const Solver &s, double delta, double *w) {
+void solve_cg(const Solver &s, double delta, int max_iter, double *w, double *timer) {
     const int M = s.M, N = s.N;
     const int local_stride = s.n_y + 2;
     const int local_size = (s.n_x + 2) * local_stride;
     const double h1 = s.h1, h2 = s.h2;
     const double ih1 = 1.0 / (h1 * h1), ih2 = 1.0 / (h2 * h2);
     const double weight = h1 * h2;
-    const int max_iter = (M - 1) * (N - 1);
 
     int trace_step = 0;
     if (M >= 800) {
@@ -289,6 +306,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
         trace_step = 100;
     }
 
+    double t = wall_time();
     double *r = new double[local_size];
     double *z = new double[local_size];
     double *p = new double[local_size];
@@ -307,6 +325,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
             Ap[index] = 0.0;
         }
     }
+    timer[TIME_INIT] += wall_time() - t;
 
     int iter = 0, restarts = 0;
     bool restart = true;
@@ -316,9 +335,13 @@ void solve_cg(const Solver &s, double delta, double *w) {
     double diff = 0.0;
     const char *reason = "max iterations reached";
 
+    const double t_grad = wall_time();
     while (iter < max_iter) {
         if (restart) {
+            t = wall_time();
             exchange_halo(s, w, send_buffer, recv_buffer);
+            timer[TIME_HALO] += wall_time() - t;
+            t = wall_time();
             zr = 0.0;
             #pragma omp parallel for schedule(static) reduction(+: zr)
             for (int il = s.i_begin; il <= s.i_end; ++il) {
@@ -333,13 +356,19 @@ void solve_cg(const Solver &s, double delta, double *w) {
                     zr += z[index] * r[index];
                 }
             }
+            timer[TIME_RESTART] += wall_time() - t;
+            t = wall_time();
             MPI_Allreduce(MPI_IN_PLACE, &zr, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+            timer[TIME_ALLREDUCE] += wall_time() - t;
             zr *= weight;
             restart = false;
             just_restarted = true;
         }
 
+        t = wall_time();
         exchange_halo(s, p, send_buffer, recv_buffer);
+        timer[TIME_HALO] += wall_time() - t;
+        t = wall_time();
         double pAp = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: pAp)
         for (int il = s.i_begin; il <= s.i_end; ++il) {
@@ -351,10 +380,14 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 pAp += Ap[index] * p[index];
             }
         }
+        timer[TIME_AP] += wall_time() - t;
+        t = wall_time();
         MPI_Allreduce(MPI_IN_PLACE, &pAp, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+        timer[TIME_ALLREDUCE] += wall_time() - t;
         pAp *= weight;
         const double alpha = zr / pAp;
 
+        t = wall_time();
         double brw = 0.0, brw_abs = 0.0, pp = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: brw, brw_abs, pp)
         for (int il = s.i_begin; il <= s.i_end; ++il) {
@@ -368,8 +401,11 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 pp += p[index] * p[index];
             }
         }
+        timer[TIME_UPDATE] += wall_time() - t;
+        t = wall_time();
         double sums[3] = {brw, brw_abs, pp};
         MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, s.comm);
+        timer[TIME_ALLREDUCE] += wall_time() - t;
         brw = sums[0];
         brw_abs = sums[1];
         pp = sums[2];
@@ -379,12 +415,14 @@ void solve_cg(const Solver &s, double delta, double *w) {
         ++iter;
 
         if (J > J_old + J_tol) {
+            t = wall_time();
             #pragma omp parallel for schedule(static)
             for (int il = s.i_begin; il <= s.i_end; ++il) {
                 for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
                     w[il * local_stride + jl] -= alpha * p[il * local_stride + jl];
                 }
             }
+            timer[TIME_ROLLBACK] += wall_time() - t;
             if (just_restarted) {
                 reason = "J stopped decreasing";
                 break;
@@ -408,6 +446,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
             break;
         }
 
+        t = wall_time();
         double zr_new = 0.0;
         #pragma omp parallel for schedule(static) reduction(+: zr_new)
         for (int il = s.i_begin; il <= s.i_end; ++il) {
@@ -417,17 +456,25 @@ void solve_cg(const Solver &s, double delta, double *w) {
                 zr_new += z[index] * r[index];
             }
         }
+        timer[TIME_Z] += wall_time() - t;
+        t = wall_time();
         MPI_Allreduce(MPI_IN_PLACE, &zr_new, 1, MPI_DOUBLE, MPI_SUM, s.comm);
+        timer[TIME_ALLREDUCE] += wall_time() - t;
         zr_new *= weight;
         const double beta = zr_new / zr;
         zr = zr_new;
+        t = wall_time();
         #pragma omp parallel for schedule(static)
         for (int il = s.i_begin; il <= s.i_end; ++il) {
             for (int jl = s.j_begin; jl <= s.j_end; ++jl) {
                 p[il * local_stride + jl] = z[il * local_stride + jl] + beta * p[il * local_stride + jl];
             }
         }
+        timer[TIME_P] += wall_time() - t;
     }
+    timer[TIME_GRAD] += wall_time() - t_grad;
+
+    t = wall_time();
 
     if (s.j_first == 0) {
         for (int il = 1; il <= s.n_x; ++il) {
@@ -460,6 +507,7 @@ void solve_cg(const Solver &s, double delta, double *w) {
     delete[] Ap;
     delete[] send_buffer;
     delete[] recv_buffer;
+    timer[TIME_FINALIZE] += wall_time() - t;
 
     if (s.rank == 0) {
         std::printf("Grad: iterations = %d (max %d), restarts = %d, stop: %s\n",
@@ -468,6 +516,12 @@ void solve_cg(const Solver &s, double delta, double *w) {
 }
 
 int main(int argc, char **argv) {
+    const double t_start = wall_time();
+    double timer[TIME_COUNT];
+    for (int k = 0; k < TIME_COUNT; ++k) {
+        timer[k] = 0.0;
+    }
+
     int provided = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
 
@@ -479,13 +533,13 @@ int main(int argc, char **argv) {
         std::printf("warning: MPI_THREAD_FUNNELED is not supported, provided = %d\n", provided);
     }
 
-    if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 0 && s.rank == 0) {
+    if (mallopt(M_MMAP_MAX, 0) == 0 && s.rank == 0) {
         std::fprintf(stderr, "warning: mallopt failed\n");
     }
 
     if (argc < 3) {
         if (s.rank == 0) {
-            std::fprintf(stderr, "usage: %s M N\n", argv[0]);
+            std::fprintf(stderr, "usage: %s M N [max_iter]\n", argv[0]);
         }
         MPI_Finalize();
         return 1;
@@ -500,19 +554,23 @@ int main(int argc, char **argv) {
         MPI_Finalize();
         return 1;
     }
+    int max_iter = (s.M - 1) * (s.N - 1);
+    if (argc >= 4 && std::atoi(argv[3]) > 0) {
+        max_iter = std::atoi(argv[3]);
+    }
 
     build_decomposition(s);
 
-    MPI_Barrier(s.comm);
-    const double t0 = MPI_Wtime();
-    build_coefficients(s);
-    const double t1 = MPI_Wtime();
     const int local_stride = s.n_y + 2;
     const int local_size = (s.n_x + 2) * local_stride;
     double *w = new double[local_size];
-    solve_cg(s, delta, w);
-    const double t2 = MPI_Wtime();
+    MPI_Barrier(s.comm);
+    timer[TIME_INIT] += wall_time() - t_start;
 
+    build_coefficients(s, timer);
+    solve_cg(s, delta, max_iter, w, timer);
+
+    double t = wall_time();
     const int ic = s.M / 2, jc = s.N / 2;
     double wmax = 0.0, wsum2 = 0.0, wcenter = 0.0;
     for (int il = 1; il <= s.n_x; ++il) {
@@ -530,23 +588,34 @@ int main(int argc, char **argv) {
     double sums_local[2] = {wsum2, wcenter};
     double sums_total[2] = {0.0, 0.0};
     MPI_Reduce(sums_local, sums_total, 2, MPI_DOUBLE, MPI_SUM, 0, s.comm);
-    double times_local[3] = {t1 - t0, t2 - t1, t2 - t0};
-    double times_total[3] = {0.0, 0.0, 0.0};
-    MPI_Reduce(times_local, times_total, 3, MPI_DOUBLE, MPI_MAX, 0, s.comm);
+    delete[] w;
+    delete[] s.Q;
+    delete[] s.F;
+    delete[] s.B;
+    timer[TIME_FINALIZE] += wall_time() - t;
+    timer[TIME_TOTAL] = wall_time() - t_start;
+    timer[TIME_OTHER] = timer[TIME_GRAD]
+                        - (timer[TIME_RESTART] + timer[TIME_AP] + timer[TIME_UPDATE] + timer[TIME_ROLLBACK]
+                           + timer[TIME_Z] + timer[TIME_P] + timer[TIME_HALO] + timer[TIME_ALLREDUCE]);
+    double timer_max[TIME_COUNT];
+    MPI_Reduce(timer, timer_max, TIME_COUNT, MPI_DOUBLE, MPI_MAX, 0, s.comm);
 
     if (s.rank == 0) {
         const double wnorm = std::sqrt(s.h1 * s.h2 * sums_total[0]);
         std::printf("max|w| = %.10f, w(%.4f, %.4f) = %.10f\n",
                     wmax_total, A1 + ic * s.h1, A2 + jc * s.h2, sums_total[1]);
         std::printf("||w|| (all nodes) = %.10f\n", wnorm);
-        std::printf("time: coefficients = %.4f s, Grad = %.4f s, total = %.4f s\n",
-                    times_total[0], times_total[1], times_total[2]);
+        std::printf("time: init = %.4f s, coefficients = %.4f s, Grad = %.4f s, finalize = %.4f s, total = %.4f s\n",
+                    timer_max[TIME_INIT], timer_max[TIME_COEFFICIENTS], timer_max[TIME_GRAD],
+                    timer_max[TIME_FINALIZE], timer_max[TIME_TOTAL]);
+        std::printf("time Grad loops: restart = %.4f s, Ap = %.4f s, update = %.4f s, rollback = %.4f s, "
+                    "z = %.4f s, p = %.4f s\n",
+                    timer_max[TIME_RESTART], timer_max[TIME_AP], timer_max[TIME_UPDATE],
+                    timer_max[TIME_ROLLBACK], timer_max[TIME_Z], timer_max[TIME_P]);
+        std::printf("time Grad comm: halo = %.4f s, allreduce = %.4f s, other = %.4f s\n",
+                    timer_max[TIME_HALO], timer_max[TIME_ALLREDUCE], timer_max[TIME_OTHER]);
     }
 
-    delete[] w;
-    delete[] s.Q;
-    delete[] s.F;
-    delete[] s.B;
     MPI_Comm_free(&s.comm);
     MPI_Finalize();
     return 0;
